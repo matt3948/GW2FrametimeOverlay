@@ -1,17 +1,23 @@
 ///----------------------------------------------------------------------------------------------------
 /// Name         :  entry.cpp
-/// Description  :  Frametime Overlay addon for Nexus: FPS, frame time graph, 1% low and a
-///                 CPU / GPU / Limit bottleneck indicator. 
+/// Description  :  Frametime Overlay addon for Nexus: FPS, frame time graph, 1% low, CPU / GPU / Limit
+///                 bottleneck indicator, and a diagnosis of what is holding the system back.
+///                 CachyOS fork: runs on Windows and under Proton/Wine on Linux.
 ///----------------------------------------------------------------------------------------------------
 
 #include <Windows.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include "nexus/Nexus.h"
 #include "imgui/imgui.h"
 #include "FrameStats.h"
 #include "Sampler.h"
+#include "SystemProbe.h"
+#include "Diagnostics.h"
+#include "Platform.h"
 
 /* Prototypes */
 void AddonLoad(AddonAPI_t* aApi);
@@ -27,8 +33,18 @@ static AddonAPI_t* APIDefs = nullptr;
 static NexusLinkData_t* NexusLink = nullptr;
 static FrameStats Stats;
 
-static const char* ADDON_NAME = "Frametime Overlay";
-static const char* KB_TOGGLE = "KB_FRAMETIME_OVERLAY_TOGGLE";
+// Separate name, signature and keybind, so this fork can run next to the original addon.
+static const char* ADDON_NAME = "Frametime Overlay (CachyOS)";
+static const char* ADDON_DIR = "FrametimeOverlayCachyOS";
+static const char* KB_TOGGLE = "KB_FRAMETIME_OVERLAY_CACHYOS_TOGGLE";
+
+/* Diagnosis state */
+static SystemSnapshot g_Sys;
+static LiveStats      g_Live;
+static DiagResult     g_Diag;
+static bool           g_DiagValid = false;
+static ULONGLONG      g_DiagTick = 0;
+static std::string    g_ReportStatus;
 
 /* Settings */
 struct Settings
@@ -38,6 +54,7 @@ struct Settings
 	bool ShowGraph = true;
 	bool ShowDetails = true;
 	bool OnlyInGameplay = true;
+	bool ShowTopIssue = true;
 	float BgAlpha = 0.45f;
 	float GpuThreshold = 90.0f;
 	float CpuThreshold = 85.0f;
@@ -54,15 +71,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
 extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
 {
-	AddonDef.Signature = (uint32_t)-48219;
+	AddonDef.Signature = (uint32_t)-48220;
 	AddonDef.APIVersion = NEXUS_API_VERSION;
 	AddonDef.Name = ADDON_NAME;
 	AddonDef.Version.Major = 2026;
-	AddonDef.Version.Minor = 11;
-	AddonDef.Version.Build = 18;
+	AddonDef.Version.Minor = 12;
+	AddonDef.Version.Build = 20;
 	AddonDef.Version.Revision = 0;
 	AddonDef.Author = "Nekonekoo";
-	AddonDef.Description = "Shows FPS, frame times, 1% low and whether you're CPU or GPU bound.";
+	AddonDef.Description = "Shows FPS, frame times, 1% low, whether you're CPU or GPU bound, and what is holding the system back. CachyOS / Proton fork.";
 	AddonDef.Load = AddonLoad;
 	AddonDef.Unload = AddonUnload;
 	AddonDef.Flags = AF_None;
@@ -76,7 +93,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
 ///----------------------------------------------------------------------------------------------------
 static std::filesystem::path SettingsPath()
 {
-	const char* dir = APIDefs ? APIDefs->Paths_GetAddonDirectory("FrametimeOverlay") : nullptr;
+	const char* dir = APIDefs ? APIDefs->Paths_GetAddonDirectory(ADDON_DIR) : nullptr;
 	return dir ? std::filesystem::path(dir) / "settings.json" : std::filesystem::path();
 }
 
@@ -123,6 +140,7 @@ static void LoadSettings()
 	ReadBool(json, "showGraph", g_Cfg.ShowGraph);
 	ReadBool(json, "showDetails", g_Cfg.ShowDetails);
 	ReadBool(json, "onlyInGameplay", g_Cfg.OnlyInGameplay);
+	ReadBool(json, "showTopIssue", g_Cfg.ShowTopIssue);
 	ReadFloat(json, "bgAlpha", g_Cfg.BgAlpha, 0.0f, 1.0f);
 	ReadFloat(json, "gpuThreshold", g_Cfg.GpuThreshold, 50.0f, 100.0f);
 	ReadFloat(json, "cpuThreshold", g_Cfg.CpuThreshold, 50.0f, 100.0f);
@@ -145,6 +163,7 @@ static void SaveSettings()
 	     << "  \"showGraph\": " << b(g_Cfg.ShowGraph) << ",\n"
 	     << "  \"showDetails\": " << b(g_Cfg.ShowDetails) << ",\n"
 	     << "  \"onlyInGameplay\": " << b(g_Cfg.OnlyInGameplay) << ",\n"
+	     << "  \"showTopIssue\": " << b(g_Cfg.ShowTopIssue) << ",\n"
 	     << "  \"bgAlpha\": " << g_Cfg.BgAlpha << ",\n"
 	     << "  \"gpuThreshold\": " << g_Cfg.GpuThreshold << ",\n"
 	     << "  \"cpuThreshold\": " << g_Cfg.CpuThreshold << ",\n"
@@ -173,7 +192,7 @@ static void DrawBadge(EBottleneck b)
 {
 	const BadgeStyle s = StyleFor(b);
 	const ImVec2 pad(6.0f, 3.0f);
-	const ImVec2 text = ImGui::CalcTextSize("GPU"); 
+	const ImVec2 text = ImGui::CalcTextSize("GPU");
 	const ImVec2 size(text.x + pad.x * 2.0f, text.y + pad.y * 2.0f);
 	const ImVec2 p = ImGui::GetCursorScreenPos();
 
@@ -187,16 +206,115 @@ static void DrawBadge(EBottleneck b)
 }
 
 ///----------------------------------------------------------------------------------------------------
+/// Diagnosis
+///----------------------------------------------------------------------------------------------------
+static ImVec4 SeverityColor(ESeverity s)
+{
+	switch (s)
+	{
+	case ESeverity::Critical: return ImVec4(1.00f, 0.38f, 0.38f, 1.0f);
+	case ESeverity::Warn:     return ImVec4(1.00f, 0.82f, 0.35f, 1.0f);
+	default:                  return ImVec4(0.66f, 0.76f, 0.92f, 1.0f);
+	}
+}
+
+static void UpdateDiagnosis(bool force)
+{
+	const ULONGLONG now = GetTickCount64();
+	if (!force && g_DiagValid && now - g_DiagTick < 2000) return;
+	g_DiagTick = now;
+
+	SystemProbe::Refresh(g_Sys);
+
+	g_Live = LiveStats{};
+	g_Live.Sampling = g_Cfg.ShowOverlay;
+	g_Live.HaveFrames = Stats.HasData();
+	g_Live.Fps = Stats.Fps();
+	g_Live.FrameMs = Stats.FrameTimeMs();
+	g_Live.Low1Fps = Stats.OnePercentLow();
+	g_Live.StutterRatio = Stats.StutterRatio();
+	g_Live.GpuUtil = Sampler::GpuUtil();
+	g_Live.MaxThreadUtil = Sampler::MaxThreadUtil();
+	g_Live.Bottleneck = Sampler::Bottleneck();
+	g_Live.ThreadSource = Sampler::ThreadSource();
+
+	g_Diag = Diagnose(g_Sys, g_Live);
+	g_DiagValid = true;
+}
+
+static std::string SystemLine()
+{
+	std::ostringstream o;
+	o << (g_Sys.IsWine ? (g_Sys.IsCachyOS ? "CachyOS" : (g_Sys.DistroName.empty() ? "Linux" : g_Sys.DistroName)) : std::string("Windows"));
+	if (g_Sys.IsWine && !g_Sys.WineVersion.empty()) o << " | " << g_Sys.WineVersion;
+	if (!g_Sys.CpuModel.empty()) o << " | " << g_Sys.CpuModel;
+	if (g_Sys.RamTotalGB > 0) o << " | RAM " << (int)(g_Sys.RamTotalGB + 0.5) << " GB";
+	if (!g_Sys.Gpu.Vendor.empty() && g_Sys.Gpu.Vendor != "unknown") o << " | GPU " << g_Sys.Gpu.Vendor;
+	return o.str();
+}
+
+static void SaveReport()
+{
+	UpdateDiagnosis(true);
+	const char* dir = APIDefs ? APIDefs->Paths_GetAddonDirectory(ADDON_DIR) : nullptr;
+	if (!dir)
+	{
+		g_ReportStatus = "Could not find the addon folder.";
+		return;
+	}
+	const std::filesystem::path path = std::filesystem::path(dir) / "diagnosis.txt";
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	std::ofstream file(path, std::ios::trunc);
+	if (!file)
+	{
+		g_ReportStatus = "Could not write the report.";
+		return;
+	}
+	file << FormatReport(g_Sys, g_Live, g_Diag);
+	g_ReportStatus = "Saved diagnosis.txt in the addon folder.";
+}
+
+static void RenderDiagnosis()
+{
+	if (!ImGui::CollapsingHeader("Diagnosis: what is holding performance back?", ImGuiTreeNodeFlags_DefaultOpen)) return;
+	UpdateDiagnosis(false);
+
+	if (!g_Cfg.ShowOverlay) ImGui::TextDisabled("Turn on \"Show overlay\" to measure live CPU and GPU load.");
+	ImGui::Text("Bottleneck: %s", BottleneckName(g_Diag.Bottleneck));
+	ImGui::TextDisabled("%s", SystemLine().c_str());
+	ImGui::Spacing();
+
+	if (g_Diag.Findings.empty()) ImGui::TextDisabled("No findings yet.");
+	for (const Finding& f : g_Diag.Findings)
+	{
+		ImGui::TextColored(SeverityColor(f.Severity), "[%s] %s", SeverityName(f.Severity), f.Title.c_str());
+		ImGui::SameLine();
+		ImGui::TextDisabled("(%s)", CategoryName(f.Category));
+		ImGui::TextWrapped("%s", f.Detail.c_str());
+		if (!f.Action.empty()) ImGui::TextWrapped("Fix: %s", f.Action.c_str());
+		ImGui::Spacing();
+	}
+
+	if (ImGui::Button("Refresh now")) UpdateDiagnosis(true);
+	ImGui::SameLine();
+	if (ImGui::Button("Save report")) SaveReport();
+	if (!g_ReportStatus.empty()) ImGui::TextDisabled("%s", g_ReportStatus.c_str());
+}
+
+///----------------------------------------------------------------------------------------------------
 /// Render
 ///----------------------------------------------------------------------------------------------------
 void RenderOverlay()
 {
-	Stats.Tick(); 
+	Stats.Tick();
 
-	// Background sampling (GPU counters, thread times) - make sure it runs ONL when overlay is visible
+	// Background sampling (GPU counters, thread times) - make sure it runs ONLY when overlay is visible
 	Sampler::SetPaused(!g_Cfg.ShowOverlay);
 	if (!g_Cfg.ShowOverlay) return;
 	if (g_Cfg.OnlyInGameplay && NexusLink && !NexusLink->IsGameplay) return;
+
+	UpdateDiagnosis(false);
 
 	ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
 		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse |
@@ -228,7 +346,13 @@ void RenderOverlay()
 			else ImGui::TextDisabled("GPU  n/a  CPU-Thread %3.0f%%", Sampler::MaxThreadUtil());
 		}
 
-		// Remember position after the user dragged it around >:c 
+		if (g_Cfg.ShowTopIssue && g_DiagValid && !g_Diag.Findings.empty())
+		{
+			const Finding& top = g_Diag.Findings.front();
+			ImGui::TextColored(SeverityColor(top.Severity), "> %s", top.Short.c_str());
+		}
+
+		// Remember position after the user dragged it around
 		const ImVec2 pos = ImGui::GetWindowPos();
 		if (!g_Cfg.Locked && (pos.x != g_Cfg.PosX || pos.y != g_Cfg.PosY) && !ImGui::IsMouseDragging(ImGuiMouseButton_Left))
 		{
@@ -249,6 +373,7 @@ void RenderOptions()
 	changed |= ImGui::Checkbox("Only show in gameplay", &g_Cfg.OnlyInGameplay);
 	changed |= ImGui::Checkbox("Show frame time graph", &g_Cfg.ShowGraph);
 	changed |= ImGui::Checkbox("Show GPU / CPU-thread usage", &g_Cfg.ShowDetails);
+	changed |= ImGui::Checkbox("Show top issue in overlay", &g_Cfg.ShowTopIssue);
 
 	ImGui::SliderFloat("Background opacity", &g_Cfg.BgAlpha, 0.0f, 1.0f, "%.2f");
 	changed |= ImGui::IsItemDeactivatedAfterEdit();
@@ -272,6 +397,9 @@ void RenderOptions()
 	}
 	ImGui::TextDisabled("GW2 mostly runs on one main thread, so total CPU usage is misleading;\n"
 	                    "this looks at the busiest single game thread instead.");
+
+	ImGui::Spacing();
+	RenderDiagnosis();
 
 	if (changed) SaveSettings();
 }
@@ -310,7 +438,7 @@ void AddonLoad(AddonAPI_t* aApi)
 	APIDefs->GUI_Register(RT_OptionsRender, RenderOptions);
 	APIDefs->InputBinds_RegisterWithString(KB_TOGGLE, OnToggleKeybind, "ALT+SHIFT+F");
 
-	APIDefs->Log(LOGL_INFO, ADDON_NAME, "Loaded.");
+	APIDefs->Log(LOGL_INFO, ADDON_NAME, Platform::IsWine() ? "Loaded (Proton/Wine mode)." : "Loaded.");
 }
 
 void AddonUnload()

@@ -265,3 +265,5 @@ __pycache__/
 .vs
 out
 x64
+build/
+dist/

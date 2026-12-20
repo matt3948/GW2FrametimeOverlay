@@ -1,0 +1,16 @@
+# systemd user service for the NVIDIA GPU helper (AMD and Intel do not need it).
+# Install:
+#   install -Dm755 build/gw2fto-gpu-helper ~/.local/bin/gw2fto-gpu-helper
+#   cp packaging/gw2fto-gpu-helper.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now gw2fto-gpu-helper.service
+[Unit]
+Description=GW2 Frametime Overlay GPU helper (NVIDIA)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/gw2fto-gpu-helper
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

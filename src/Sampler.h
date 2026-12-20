@@ -30,6 +30,9 @@ namespace Sampler
 	/// Thresholds in percent, editable from the options.
 	void SetThresholds(float aGpu, float aCpu);
 
+	/// Which thread-CPU reader produced the last sample: "proc" (Linux /proc), "win32" (GetThreadTimes) or "none".
+	const char* ThreadSource();
+
 	/// While paused, no counters or thread times are read at all.
 	void SetPaused(bool aPaused);
 }

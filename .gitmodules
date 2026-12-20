@@ -1,6 +1,0 @@
-[submodule "src/imgui"]
-	path = src/imgui
-	url = https://github.com/RaidcoreGG/imgui
-[submodule "src/nexus"]
-	path = src/nexus
-	url = https://github.com/RaidcoreGG/Nexus-API

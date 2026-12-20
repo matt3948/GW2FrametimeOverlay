@@ -4,13 +4,18 @@
 ///----------------------------------------------------------------------------------------------------
 
 #include "Sampler.h"
+#include "Parse.h"
+#include "Platform.h"
+#include "SystemProbe.h"
 
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <Pdh.h>
 #include <PdhMsg.h>
 
+#include <algorithm>
 #include <atomic>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -33,6 +38,7 @@ namespace
 	std::atomic<float> s_GpuThreshold{ 90.0f };
 	std::atomic<float> s_CpuThreshold{ 85.0f };
 	std::atomic<bool>  s_Paused{ false };
+	std::atomic<int>   s_ThreadSource{ 0 };   // 0 none, 1 proc, 2 win32
 
 	class GpuCounter
 	{
@@ -97,7 +103,13 @@ namespace
 			for (auto& [tid, info] : m_Threads) CloseHandle(info.Handle);
 		}
 
-		void Reset() { m_LastQpc.QuadPart = 0; }
+		void Reset()
+		{
+			m_LastQpc.QuadPart = 0;
+			for (auto& [tid, info] : m_Threads) CloseHandle(info.Handle);
+			m_Threads.clear();
+		}
+		bool HasSamples() const { return !m_Threads.empty(); }
 
 		float Read(DWORD aIgnoreTid)
 		{
@@ -172,6 +184,62 @@ namespace
 		LARGE_INTEGER                   m_LastQpc{};
 	};
 
+	/// Under Proton/Wine every Wine thread is a Linux thread, so the per-thread CPU time is read from
+	/// /proc/self/task/<tid>/stat. Same result as the Windows path, but it works where GetThreadTimes
+	/// may not reflect Linux scheduler time.
+	class ProcThreadCpu
+	{
+	public:
+		ProcThreadCpu()
+		{
+			LARGE_INTEGER f;
+			QueryPerformanceFrequency(&f);
+			m_Freq = f.QuadPart;
+		}
+
+		void Reset()
+		{
+			m_Last.clear();
+			m_LastQpc.QuadPart = 0;
+		}
+
+		/// Number of threads whose stat file could be read in the last Read().
+		size_t LastCount() const { return m_LastCount; }
+
+		float Read()
+		{
+			LARGE_INTEGER now;
+			QueryPerformanceCounter(&now);
+			const bool haveWall = m_LastQpc.QuadPart != 0;
+			const double wallSec = haveWall ? (double)(now.QuadPart - m_LastQpc.QuadPart) / (double)m_Freq : 0.0;
+			m_LastQpc = now;
+
+			std::unordered_map<std::string, uint64_t> current;
+			double best = 0.0;
+			m_LastCount = 0;
+			for (const std::string& tid : Platform::ListLinuxDir("/proc/self/task"))
+			{
+				uint64_t ticks = 0;
+				if (!Parse::StatCpuTicks(Platform::ReadLinuxFile("/proc/self/task/" + tid + "/stat", 1024), ticks))
+					continue;
+				m_LastCount++;
+				current[tid] = ticks;
+
+				const auto it = m_Last.find(tid);
+				if (haveWall && wallSec > 0.0 && it != m_Last.end() && ticks >= it->second)
+					best = (std::max)(best, Parse::CpuPercent(ticks - it->second, wallSec));
+			}
+			m_Last.swap(current);
+			return best > 100.0 ? 100.0f : (float)best;
+		}
+
+	private:
+		std::unordered_map<std::string, uint64_t> m_Last;
+		LARGE_INTEGER m_LastQpc{};
+		LONGLONG      m_Freq = 1;
+		size_t        m_LastCount = 0;
+	};
+
 	EBottleneck Classify(float aGpu, float aCpu)
 	{
 		const bool gpuKnown = aGpu >= 0.0f;
@@ -188,6 +256,8 @@ namespace
 
 		ThreadCpu cpu;
 		const DWORD selfTid = GetCurrentThreadId();
+		const bool wine = Platform::IsWine();
+		ProcThreadCpu procCpu;
 
 		float gpuAvg = -1.0f, cpuAvg = 0.0f;
 		EBottleneck shown = EBottleneck::Unknown, pending = EBottleneck::Unknown;
@@ -203,6 +273,8 @@ namespace
 				{
 					gpu.Close();
 					gpuOk = false;
+					procCpu.Reset();
+					cpu.Reset();
 					s_GpuUtil.store(-1.0f);
 					s_MaxThreadUtil.store(0.0f);
 					s_Bottleneck.store((int)EBottleneck::Unknown);
@@ -212,22 +284,42 @@ namespace
 			}
 			if (wasPaused)
 			{
-				gpuOk = gpu.Open();
+				gpuOk = wine ? false : gpu.Open();
 				gpuRetry = 0;
 				cpu.Reset();
+				procCpu.Reset();
 				gpuAvg = -1.0f; cpuAvg = 0.0f;
 				shown = pending = EBottleneck::Unknown; pendingCount = 0;
 				wasPaused = false;
 				continue; 
 			}
 
-			float g = gpuOk ? gpu.Read() : -1.0f;
-			if (g < 0.0f && ++gpuRetry >= 20) { gpuOk = gpu.Open(); gpuRetry = 0; }
-			if (g >= 0.0f) gpuRetry = 0;
+			float g = -1.0f;
+			float c = 0.0f;
+			if (wine)
+			{
+				g = SystemProbe::GpuUtilLinux();
+				c = procCpu.Read();
+				if (procCpu.LastCount() > 0)
+				{
+					s_ThreadSource.store(1);
+				}
+				else
+				{
+					// /proc not readable here: use the same Win32 method the original addon used.
+					c = cpu.Read(selfTid);
+					s_ThreadSource.store(cpu.HasSamples() ? 2 : 0);
+				}
+			}
+			else
+			{
+				g = gpuOk ? gpu.Read() : -1.0f;
+				if (g < 0.0f && ++gpuRetry >= 20) { gpuOk = gpu.Open(); gpuRetry = 0; }
+				if (g >= 0.0f) gpuRetry = 0;
+				c = cpu.Read(selfTid);
+			}
 
 			gpuAvg = (g < 0.0f) ? -1.0f : (gpuAvg < 0.0f ? g : gpuAvg + SMOOTHING * (g - gpuAvg));
-
-			const float c = cpu.Read(selfTid);
 			cpuAvg += SMOOTHING * (c - cpuAvg);
 
 			s_GpuUtil.store(gpuAvg);
@@ -263,6 +355,16 @@ namespace Sampler
 	}
 
 	float       GpuUtil()       { return s_GpuUtil.load(); }
+
+	const char* ThreadSource()
+	{
+		switch (s_ThreadSource.load())
+		{
+		case 1:  return "proc";
+		case 2:  return "win32";
+		default: return "none";
+		}
+	}
 	float       MaxThreadUtil() { return s_MaxThreadUtil.load(); }
 	EBottleneck Bottleneck()    { return (EBottleneck)s_Bottleneck.load(); }
 

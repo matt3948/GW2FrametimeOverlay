@@ -51,6 +51,18 @@ public:
 	float OnePercentLow() const { return m_Low1; }
 	float GraphMax()    const { return m_GraphMax; }
 
+	/// True once at least one update window has been computed.
+	bool  HasData()     const { return m_FrameTimeMs > 0.0f; }
+
+	/// 99th percentile frame time over the window, in ms.
+	float P99Ms()       const { return m_P99Ms; }
+
+	/// Average frame time over the window, in ms.
+	float WindowAvgMs() const { return m_WinAvgMs; }
+
+	/// Worst 1% of frames divided by the average. About 1.0 when frame times are steady; 2.0+ means spikes.
+	float StutterRatio() const { return m_WinAvgMs > 0.0f ? m_P99Ms / m_WinAvgMs : 0.0f; }
+
 	const float* GraphData()   const { return m_Graph; }
 	int          GraphOffset() const { return m_GraphPos; }
 
@@ -81,6 +93,8 @@ private:
 			std::nth_element(m_Scratch.begin(), m_Scratch.begin() + idx, m_Scratch.end());
 			const float p99 = m_Scratch[idx];
 			m_Low1 = p99 > 0.0f ? 1000.0f / p99 : 0.0f;
+			m_P99Ms = p99;
+			m_WinAvgMs = total / (float)m_Scratch.size();
 
 			float gmax = 0.0f;
 			for (float v : m_Graph) gmax = (std::max)(gmax, v);
@@ -105,5 +119,7 @@ private:
 	float              m_Fps = 0.0f;
 	float              m_FrameTimeMs = 0.0f;
 	float              m_Low1 = 0.0f;
+	float              m_P99Ms = 0.0f;
+	float              m_WinAvgMs = 0.0f;
 	float              m_GraphMax = 16.7f;
 };
