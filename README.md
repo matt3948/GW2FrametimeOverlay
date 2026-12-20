@@ -109,8 +109,8 @@ the same Wine or Proton prefix you use for GW2 if you want to see what that envi
 ## Known limitations
 * AMD and Intel GPU load is whole-GPU, not per-process. The overlay shows whole-GPU load while you game, which is the
   relevant number, but other GPU work also counts.
-* Settings are read as generic key/value pairs and matched by keyword. Keyword matches are labelled as such, and the full dump is in the saved report. Send a `diagnosis.txt` if the
-  matches are wrong and the rules can be adjusted.
+* Settings are read as generic key/value pairs and matched by keyword. Keyword matches are labelled as such, and the full dump is in the saved report. Read `diagnosis.txt` if the
+  matches are wrong and adjust.
 * CPU temperature needs a hwmon sensor (`k10temp`, `zenpower`, `coretemp` or `cpu_thermal`). Without one, the temperature
   finding is skipped.
 * Inside Flatpak or sandboxed Proton setups, some `/sys` or `/proc` paths may be hidden. The rules then have less data and
