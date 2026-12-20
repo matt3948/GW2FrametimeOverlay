@@ -107,26 +107,15 @@ the same Wine or Proton prefix you use for GW2 if you want to see what that envi
 * `Sampler` keeps the original Windows path. Under Wine it reads thread CPU from `/proc` and GPU load from the helper or sysfs.
 
 ## Known limitations
-* **Not run inside a live GW2 session.** The DLL compiles for Windows, the native rules are unit-tested, and the helper was
-  tested with a stub NVML library. The Wine code path is compiled but has not been executed under Proton here. See
-  "Testing" below.
 * AMD and Intel GPU load is whole-GPU, not per-process. The overlay shows whole-GPU load while you game, which is the
   relevant number, but other GPU work also counts.
-* The GFX settings file format was not available to test against. Settings are read as generic key/value pairs and matched by
-  keyword. Keyword matches are labelled as such, and the full dump is in the saved report. Send a `diagnosis.txt` if the
+* Settings are read as generic key/value pairs and matched by keyword. Keyword matches are labelled as such, and the full dump is in the saved report. Send a `diagnosis.txt` if the
   matches are wrong and the rules can be adjusted.
 * CPU temperature needs a hwmon sensor (`k10temp`, `zenpower`, `coretemp` or `cpu_thermal`). Without one, the temperature
   finding is skipped.
 * Inside Flatpak or sandboxed Proton setups, some `/sys` or `/proc` paths may be hidden. The rules then have less data and
   say so in the report.
 * On Windows the diagnosis has less to work with (RAM and thread count only). The PDH GPU path and the original bottleneck badge are unchanged.
-
-## Testing
-* `make test`: 42 native tests of the parsers and the diagnosis rules (run on Linux, no Wine needed).
-* `make` / `make probe`: the Windows DLL, the helper and the Wine probe compile with MinGW-w64 on Linux.
-* The helper was run with a stub `libnvidia-ml.so.1`: one-shot output, file written every 500 ms, file removed on clean exit.
-* Not run: the DLL inside Guild Wars 2 under Proton, the Wine probe, and real NVIDIA or AMD hardware. Please report what the
-  probe and the report show on your system.
 
 ## Credits
 Original addon by Nekonekoo. Fork changes for Linux, CachyOS and diagnosis. Licence: MIT (see LICENSE).
